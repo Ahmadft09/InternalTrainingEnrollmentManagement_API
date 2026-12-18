@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { z } from 'zod';
 
 export const registerSchema = z.object({
@@ -50,7 +51,12 @@ export const createTrainingSchema = z
 export const updateTrainingSchema = z
   .object({
     title: z.string().trim().min(3, 'Title must be at least 3 characters').max(160).optional(),
-    description: z.string().trim().min(10, 'Description must be at least 10 characters').max(4000).optional(),
+    description: z
+      .string()
+      .trim()
+      .min(10, 'Description must be at least 10 characters')
+      .max(4000)
+      .optional(),
     category: z.string().trim().min(2).max(80).optional(),
     location: z.string().trim().min(2).max(120).optional(),
     startDate: z
@@ -83,7 +89,12 @@ export const updateTrainingSchema = z
   );
 
 export const createEnrollmentSchema = z.object({
-  trainingId: z.string().uuid('Valid trainingId UUID is required'),
+  trainingId: z
+    .string()
+    .trim()
+    .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+      message: 'Valid trainingId is required',
+    }),
   notes: z
     .string()
     .trim()

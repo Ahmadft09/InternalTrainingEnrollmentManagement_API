@@ -1,9 +1,3 @@
-databases:
-  - name: training-enrollment-db
-    plan: free
-    databaseName: training_enrollment
-    user: training_user
-
 services:
   - type: web
     name: internal-training-enrollment-api
@@ -15,12 +9,8 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      - key: DATABASE_URL
-        fromDatabase:
-          name: training-enrollment-db
-          property: connectionString
-      - key: DATABASE_SSL
-        value: "true"
+      - key: MONGODB_URI
+        sync: false
       - key: JWT_SECRET
         generateValue: true
       - key: JWT_EXPIRES_IN

@@ -1,5 +1,5 @@
 import { NextFunction, Request, Response } from 'express';
-import { DbExecutor } from '../db/pool.js';
+import { UserModel } from '../models/User.js';
 import { JwtPayload, UserRole } from '../types/domain.js';
 import { ForbiddenError, UnauthorizedError } from '../utils/errors.js';
 import { verifyAuthToken } from '../utils/jwt.js';
@@ -8,7 +8,7 @@ export interface AuthenticatedRequest extends Request {
   user?: JwtPayload;
 }
 
-export function createAuthMiddleware(db: DbExecutor, jwtSecret: string) {
+export function createAuthMiddleware(jwtSecret: string) {
   return async function authenticateJwt(
     req: AuthenticatedRequest,
     _res: Response,
@@ -27,21 +27,16 @@ export function createAuthMiddleware(db: DbExecutor, jwtSecret: string) {
 
       const payload = verifyAuthToken(token, jwtSecret);
 
-      // Verify user still exists and use authoritative role from database
-      const userResult = await db.query<{
-        id: string;
-        email: string;
-        name: string;
-        role: UserRole;
-      }>('SELECT id, email, name, role FROM users WHERE id = $1', [payload.sub]);
+      const dbUser = await UserModel.findById(payload.sub)
+        .select('email name role')
+        .lean<{ _id: unknown; email: string; name: string; role: UserRole }>();
 
-      const dbUser = userResult.rows[0];
       if (!dbUser) {
         throw new UnauthorizedError('User account no longer exists');
       }
 
       req.user = {
-        sub: dbUser.id,
+        sub: String(dbUser._id),
         email: dbUser.email,
         name: dbUser.name,
         role: dbUser.role,

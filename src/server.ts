@@ -1,14 +1,13 @@
-import { loadConfig } from './config/env.js';
-import { createPgExecutor } from './db/pool.js';
-import { initializeSchema } from './db/schema.js';
 import { createApp } from './app.js';
+import { loadConfig } from './config/env.js';
+import { connectMongo, disconnectMongo } from './db/mongo.js';
 
 async function bootstrap() {
   const config = loadConfig();
-  const db = createPgExecutor(config.databaseUrl, config.databaseSsl);
+  await connectMongo(config.mongodbUri);
+  console.log('Connected to MongoDB');
 
-  await initializeSchema(db);
-  const app = createApp(db, config);
+  const app = createApp(config);
 
   const server = app.listen(config.port, () => {
     console.log(`API server running on port ${config.port} (${config.nodeEnv})`);
@@ -17,7 +16,7 @@ async function bootstrap() {
   const shutdown = async (signal: string) => {
     console.log(`Received ${signal}, shutting down gracefully...`);
     server.close(async () => {
-      await db.close();
+      await disconnectMongo();
       process.exit(0);
     });
   };

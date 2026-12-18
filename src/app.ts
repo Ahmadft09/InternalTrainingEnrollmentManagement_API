@@ -3,7 +3,6 @@ import express, { RequestHandler } from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import { AppConfig } from './config/env.js';
-import { DbExecutor } from './db/pool.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { createAuthRouter } from './routes/authRoutes.js';
@@ -14,7 +13,7 @@ import { AuthService } from './services/authService.js';
 import { EnrollmentService } from './services/enrollmentService.js';
 import { TrainingService } from './services/trainingService.js';
 
-export function createApp(db: DbExecutor, config: AppConfig) {
+export function createApp(config: AppConfig) {
   const app = express();
 
   app.set('trust proxy', 1);
@@ -55,10 +54,10 @@ export function createApp(db: DbExecutor, config: AppConfig) {
           },
         });
 
-  const authenticateJwt = createAuthMiddleware(db, config.jwtSecret);
-  const authService = new AuthService(db, config.jwtSecret, config.jwtExpiresIn);
-  const trainingService = new TrainingService(db);
-  const enrollmentService = new EnrollmentService(db);
+  const authenticateJwt = createAuthMiddleware(config.jwtSecret);
+  const authService = new AuthService(config.jwtSecret, config.jwtExpiresIn);
+  const trainingService = new TrainingService();
+  const enrollmentService = new EnrollmentService();
 
   app.get('/', (_req, res) => {
     res.status(200).json({
@@ -68,7 +67,7 @@ export function createApp(db: DbExecutor, config: AppConfig) {
     });
   });
 
-  app.use('/api/health', createHealthRouter(db));
+  app.use('/api/health', createHealthRouter());
   app.use('/api/auth', createAuthRouter(authService, authenticateJwt, authLimiter));
   app.use('/api/trainings', createTrainingRouter(trainingService, enrollmentService, authenticateJwt));
   app.use('/api/enrollments', createEnrollmentRouter(enrollmentService, authenticateJwt));

@@ -1,58 +1,59 @@
-import { DbExecutor } from '../db/pool.js';
+import mongoose from 'mongoose';
+import { EnrollmentModel } from '../models/Enrollment.js';
+import { TrainingDocument, TrainingModel } from '../models/Training.js';
 import { EnrollmentStatus, JwtPayload, TrainingProgram, TrainingStatus } from '../types/domain.js';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../utils/errors.js';
 
-interface TrainingRow {
-  id: string;
-  title: string;
-  description: string;
-  category: string;
-  location: string;
-  start_date: Date | string;
-  end_date: Date | string;
-  seat_limit: number;
-  status: TrainingStatus;
-  trainer_id: string;
-  trainer_name: string;
-  trainer_email: string;
-  enrolled_count: number;
-  my_enrollment_id: string | null;
-  my_enrollment_status: EnrollmentStatus | null;
-  created_at: Date | string;
-  updated_at: Date | string;
+interface PopulatedTrainer {
+  _id: unknown;
+  name: string;
+  email: string;
 }
 
-function mapTrainingRow(row: TrainingRow, currentUserId: string): TrainingProgram {
-  const enrolledCount = Number(row.enrolled_count || 0);
-  const availableSeats = Math.max(row.seat_limit - enrolledCount, 0);
+type TrainingLean = Omit<TrainingDocument, 'trainerId'> & {
+  _id: unknown;
+  trainerId: PopulatedTrainer | unknown;
+};
+
+function mapTraining(
+  doc: TrainingLean,
+  currentUserId: string,
+  myEnrollment?: { id: string; status: EnrollmentStatus } | null
+): TrainingProgram {
+  const trainerObj =
+    doc.trainerId && typeof doc.trainerId === 'object' && 'name' in doc.trainerId
+      ? (doc.trainerId as PopulatedTrainer)
+      : { _id: doc.trainerId, name: 'Unknown Trainer', email: '' };
+
+  const trainerIdStr = String(trainerObj._id);
+  const enrolledCount = Number(doc.enrolledCount || 0);
+  const availableSeats = Math.max(doc.seatLimit - enrolledCount, 0);
 
   return {
-    id: row.id,
-    title: row.title,
-    description: row.description,
-    category: row.category,
-    location: row.location,
-    startDate: new Date(row.start_date).toISOString(),
-    endDate: new Date(row.end_date).toISOString(),
-    seatLimit: row.seat_limit,
-    status: row.status,
-    trainerId: row.trainer_id,
-    trainerName: row.trainer_name,
-    trainerEmail: row.trainer_email,
+    id: String(doc._id),
+    title: doc.title,
+    description: doc.description,
+    category: doc.category,
+    location: doc.location,
+    startDate: new Date(doc.startDate).toISOString(),
+    endDate: new Date(doc.endDate).toISOString(),
+    seatLimit: doc.seatLimit,
+    status: doc.status,
+    trainerId: trainerIdStr,
+    trainerName: trainerObj.name,
+    trainerEmail: trainerObj.email,
     enrolledCount,
     availableSeats,
     isFull: availableSeats === 0,
-    isOwner: row.trainer_id === currentUserId,
-    myEnrollmentId: row.my_enrollment_id ?? null,
-    myEnrollmentStatus: row.my_enrollment_status ?? null,
-    createdAt: new Date(row.created_at).toISOString(),
-    updatedAt: new Date(row.updated_at).toISOString(),
+    isOwner: trainerIdStr === currentUserId,
+    myEnrollmentId: myEnrollment?.id ?? null,
+    myEnrollmentStatus: myEnrollment?.status ?? null,
+    createdAt: new Date(doc.createdAt).toISOString(),
+    updatedAt: new Date(doc.updatedAt).toISOString(),
   };
 }
 
 export class TrainingService {
-  constructor(private readonly db: DbExecutor) {}
-
   async listTrainings(
     currentUser: JwtPayload,
     filters?: {
@@ -62,104 +63,82 @@ export class TrainingService {
       mine?: boolean;
     }
   ): Promise<TrainingProgram[]> {
-    const conditions: string[] = [];
-    const params: unknown[] = [currentUser.sub];
-
-    if (filters?.search) {
-      params.push(`%${filters.search.trim()}%`);
-      const idx = params.length;
-      conditions.push(`(t.title ILIKE $${idx} OR t.description ILIKE $${idx} OR u.name ILIKE $${idx})`);
-    }
+    const query: Record<string, unknown> = {};
 
     if (filters?.category && filters.category !== 'ALL') {
-      params.push(filters.category.trim());
-      conditions.push(`t.category = $${params.length}`);
+      query.category = filters.category.trim();
     }
 
     if (filters?.status && (filters.status === 'OPEN' || filters.status === 'CLOSED')) {
-      params.push(filters.status);
-      conditions.push(`t.status = $${params.length}`);
+      query.status = filters.status;
     }
 
     if (filters?.mine) {
-      conditions.push(`t.trainer_id = $1`);
+      query.trainerId = currentUser.sub;
     }
 
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const docs = await TrainingModel.find(query)
+      .populate('trainerId', 'name email')
+      .sort({ startDate: 1, createdAt: -1 })
+      .lean<TrainingLean[]>();
 
-    const sql = `
-      SELECT
-        t.id,
-        t.title,
-        t.description,
-        t.category,
-        t.location,
-        t.start_date,
-        t.end_date,
-        t.seat_limit,
-        t.status,
-        t.trainer_id,
-        u.name AS trainer_name,
-        u.email AS trainer_email,
-        COALESCE(SUM(CASE WHEN e.status IN ('ENROLLED', 'COMPLETED') THEN 1 ELSE 0 END), 0)::int AS enrolled_count,
-        me.id AS my_enrollment_id,
-        me.status AS my_enrollment_status,
-        t.created_at,
-        t.updated_at
-      FROM trainings t
-      JOIN users u ON u.id = t.trainer_id
-      LEFT JOIN enrollments e ON e.training_id = t.id
-      LEFT JOIN enrollments me
-        ON me.training_id = t.id
-        AND me.employee_id = $1
-        AND me.status IN ('ENROLLED', 'COMPLETED')
-      ${whereClause}
-      GROUP BY t.id, u.name, u.email, me.id, me.status
-      ORDER BY t.start_date ASC, t.created_at DESC
-    `;
+    const trainingIds = docs.map((d) => d._id);
+    const myEnrollments = await EnrollmentModel.find({
+      trainingId: { $in: trainingIds },
+      employeeId: currentUser.sub,
+      status: { $in: ['ENROLLED', 'COMPLETED'] },
+    })
+      .select('trainingId status')
+      .lean<{ _id: unknown; trainingId: unknown; status: EnrollmentStatus }[]>();
 
-    const result = await this.db.query<TrainingRow>(sql, params);
-    return result.rows.map((row) => mapTrainingRow(row, currentUser.sub));
+    const myMap = new Map<string, { id: string; status: EnrollmentStatus }>();
+    for (const enr of myEnrollments) {
+      myMap.set(String(enr.trainingId), { id: String(enr._id), status: enr.status });
+    }
+
+    let mapped = docs.map((doc) =>
+      mapTraining(doc, currentUser.sub, myMap.get(String(doc._id)) ?? null)
+    );
+
+    if (filters?.search && filters.search.trim().length > 0) {
+      const q = filters.search.trim().toLowerCase();
+      mapped = mapped.filter(
+        (t) =>
+          t.title.toLowerCase().includes(q) ||
+          t.description.toLowerCase().includes(q) ||
+          t.trainerName.toLowerCase().includes(q)
+      );
+    }
+
+    return mapped;
   }
 
   async getTrainingById(trainingId: string, currentUser: JwtPayload): Promise<TrainingProgram> {
-    const sql = `
-      SELECT
-        t.id,
-        t.title,
-        t.description,
-        t.category,
-        t.location,
-        t.start_date,
-        t.end_date,
-        t.seat_limit,
-        t.status,
-        t.trainer_id,
-        u.name AS trainer_name,
-        u.email AS trainer_email,
-        COALESCE(SUM(CASE WHEN e.status IN ('ENROLLED', 'COMPLETED') THEN 1 ELSE 0 END), 0)::int AS enrolled_count,
-        me.id AS my_enrollment_id,
-        me.status AS my_enrollment_status,
-        t.created_at,
-        t.updated_at
-      FROM trainings t
-      JOIN users u ON u.id = t.trainer_id
-      LEFT JOIN enrollments e ON e.training_id = t.id
-      LEFT JOIN enrollments me
-        ON me.training_id = t.id
-        AND me.employee_id = $2
-        AND me.status IN ('ENROLLED', 'COMPLETED')
-      WHERE t.id = $1
-      GROUP BY t.id, u.name, u.email, me.id, me.status
-    `;
-
-    const result = await this.db.query<TrainingRow>(sql, [trainingId, currentUser.sub]);
-    const row = result.rows[0];
-    if (!row) {
+    if (!mongoose.Types.ObjectId.isValid(trainingId)) {
       throw new NotFoundError('Training program not found');
     }
 
-    return mapTrainingRow(row, currentUser.sub);
+    const doc = await TrainingModel.findById(trainingId)
+      .populate('trainerId', 'name email')
+      .lean<TrainingLean>();
+
+    if (!doc) {
+      throw new NotFoundError('Training program not found');
+    }
+
+    const myEnrollment = await EnrollmentModel.findOne({
+      trainingId: doc._id,
+      employeeId: currentUser.sub,
+      status: { $in: ['ENROLLED', 'COMPLETED'] },
+    })
+      .select('status')
+      .lean<{ _id: unknown; status: EnrollmentStatus }>();
+
+    return mapTraining(
+      doc,
+      currentUser.sub,
+      myEnrollment ? { id: String(myEnrollment._id), status: myEnrollment.status } : null
+    );
   }
 
   async createTraining(
@@ -175,24 +154,20 @@ export class TrainingService {
       status: TrainingStatus;
     }
   ): Promise<TrainingProgram> {
-    const inserted = await this.db.query<{ id: string }>(
-      `INSERT INTO trainings (title, description, category, location, start_date, end_date, seat_limit, status, trainer_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-       RETURNING id`,
-      [
-        input.title.trim(),
-        input.description.trim(),
-        input.category.trim(),
-        input.location.trim(),
-        new Date(input.startDate).toISOString(),
-        new Date(input.endDate).toISOString(),
-        input.seatLimit,
-        input.status,
-        trainer.sub,
-      ]
-    );
+    const created = await TrainingModel.create({
+      title: input.title.trim(),
+      description: input.description.trim(),
+      category: input.category.trim(),
+      location: input.location.trim(),
+      startDate: new Date(input.startDate),
+      endDate: new Date(input.endDate),
+      seatLimit: input.seatLimit,
+      enrolledCount: 0,
+      status: input.status,
+      trainerId: trainer.sub,
+    });
 
-    return this.getTrainingById(inserted.rows[0].id, trainer);
+    return this.getTrainingById(String(created._id), trainer);
   }
 
   async updateTraining(
@@ -209,113 +184,93 @@ export class TrainingService {
       status?: TrainingStatus;
     }
   ): Promise<TrainingProgram> {
-    await this.db.withTransaction(async (client) => {
-      const existingRes = await client.query<{
-        id: string;
-        trainer_id: string;
-        start_date: Date | string;
-        end_date: Date | string;
-        seat_limit: number;
-      }>(
-        'SELECT id, trainer_id, start_date, end_date, seat_limit FROM trainings WHERE id = $1 FOR UPDATE',
-        [trainingId]
-      );
+    if (!mongoose.Types.ObjectId.isValid(trainingId)) {
+      throw new NotFoundError('Training program not found');
+    }
 
-      const existing = existingRes.rows[0];
-      if (!existing) {
+    const existing = await TrainingModel.findById(trainingId);
+    if (!existing) {
+      throw new NotFoundError('Training program not found');
+    }
+
+    if (String(existing.trainerId) !== trainer.sub) {
+      throw new ForbiddenError('Only the trainer who created this training program can modify it');
+    }
+
+    const nextStart = input.startDate ? new Date(input.startDate) : existing.startDate;
+    const nextEnd = input.endDate ? new Date(input.endDate) : existing.endDate;
+    if (nextEnd.getTime() < nextStart.getTime()) {
+      throw new BadRequestError('End date must be on or after start date');
+    }
+
+    const updateSet: Record<string, unknown> = {};
+    if (input.title !== undefined) updateSet.title = input.title.trim();
+    if (input.description !== undefined) updateSet.description = input.description.trim();
+    if (input.category !== undefined) updateSet.category = input.category.trim();
+    if (input.location !== undefined) updateSet.location = input.location.trim();
+    if (input.startDate !== undefined) updateSet.startDate = nextStart;
+    if (input.endDate !== undefined) updateSet.endDate = nextEnd;
+    if (input.seatLimit !== undefined) updateSet.seatLimit = input.seatLimit;
+    if (input.status !== undefined) updateSet.status = input.status;
+
+    if (Object.keys(updateSet).length === 0) {
+      throw new BadRequestError('No valid fields provided to update');
+    }
+
+    const filter: Record<string, unknown> = {
+      _id: trainingId,
+      trainerId: trainer.sub,
+    };
+    if (input.seatLimit !== undefined) {
+      filter.enrolledCount = { $lte: input.seatLimit };
+    }
+
+    const updated = await TrainingModel.findOneAndUpdate(
+      filter,
+      { $set: updateSet },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      const refreshed = await TrainingModel.findById(trainingId);
+      if (!refreshed) {
         throw new NotFoundError('Training program not found');
       }
-
-      if (existing.trainer_id !== trainer.sub) {
-        throw new ForbiddenError('Only the trainer who created this training program can modify it');
-      }
-
-      const nextStart = input.startDate ? new Date(input.startDate) : new Date(existing.start_date);
-      const nextEnd = input.endDate ? new Date(input.endDate) : new Date(existing.end_date);
-      if (nextEnd.getTime() < nextStart.getTime()) {
-        throw new BadRequestError('End date must be on or after start date');
-      }
-
-      if (input.seatLimit !== undefined) {
-        const activeRes = await client.query<{ active_count: number }>(
-          `SELECT COUNT(*)::int AS active_count
-           FROM enrollments
-           WHERE training_id = $1 AND status IN ('ENROLLED', 'COMPLETED')`,
-          [trainingId]
-        );
-        const activeCount = Number(activeRes.rows[0]?.active_count || 0);
-        if (input.seatLimit < activeCount) {
-          throw new ConflictError(
-            `Cannot reduce seat limit to ${input.seatLimit} because ${activeCount} employees are currently enrolled`,
-            'SEAT_LIMIT_BELOW_ENROLLED'
-          );
-        }
-      }
-
-      const updates: string[] = [];
-      const values: unknown[] = [];
-
-      const pushUpdate = (column: string, value: unknown) => {
-        values.push(value);
-        updates.push(`${column} = $${values.length}`);
-      };
-
-      if (input.title !== undefined) pushUpdate('title', input.title.trim());
-      if (input.description !== undefined) pushUpdate('description', input.description.trim());
-      if (input.category !== undefined) pushUpdate('category', input.category.trim());
-      if (input.location !== undefined) pushUpdate('location', input.location.trim());
-      if (input.startDate !== undefined) pushUpdate('start_date', nextStart.toISOString());
-      if (input.endDate !== undefined) pushUpdate('end_date', nextEnd.toISOString());
-      if (input.seatLimit !== undefined) pushUpdate('seat_limit', input.seatLimit);
-      if (input.status !== undefined) pushUpdate('status', input.status);
-
-      if (updates.length === 0) {
-        throw new BadRequestError('No valid fields provided to update');
-      }
-
-      updates.push('updated_at = NOW()');
-      values.push(trainingId);
-
-      await client.query(
-        `UPDATE trainings SET ${updates.join(', ')} WHERE id = $${values.length}`,
-        values
+      throw new ConflictError(
+        `Cannot reduce seat limit to ${input.seatLimit} because ${refreshed.enrolledCount} employees are currently enrolled`,
+        'SEAT_LIMIT_BELOW_ENROLLED'
       );
-    });
+    }
 
     return this.getTrainingById(trainingId, trainer);
   }
 
   async deleteTraining(trainingId: string, trainer: JwtPayload): Promise<void> {
-    await this.db.withTransaction(async (client) => {
-      const existingRes = await client.query<{ id: string; trainer_id: string }>(
-        'SELECT id, trainer_id FROM trainings WHERE id = $1 FOR UPDATE',
-        [trainingId]
-      );
+    if (!mongoose.Types.ObjectId.isValid(trainingId)) {
+      throw new NotFoundError('Training program not found');
+    }
 
-      const existing = existingRes.rows[0];
-      if (!existing) {
-        throw new NotFoundError('Training program not found');
-      }
+    const existing = await TrainingModel.findById(trainingId);
+    if (!existing) {
+      throw new NotFoundError('Training program not found');
+    }
 
-      if (existing.trainer_id !== trainer.sub) {
-        throw new ForbiddenError('Only the trainer who created this training program can delete it');
-      }
+    if (String(existing.trainerId) !== trainer.sub) {
+      throw new ForbiddenError('Only the trainer who created this training program can delete it');
+    }
 
-      const activeRes = await client.query<{ active_count: number }>(
-        `SELECT COUNT(*)::int AS active_count
-         FROM enrollments
-         WHERE training_id = $1 AND status IN ('ENROLLED', 'COMPLETED')`,
-        [trainingId]
-      );
-      const activeCount = Number(activeRes.rows[0]?.active_count || 0);
-      if (activeCount > 0) {
-        throw new ConflictError(
-          'Cannot delete a training program with active enrollments. Close the training or cancel enrollments first.',
-          'HAS_ACTIVE_ENROLLMENTS'
-        );
-      }
-
-      await client.query('DELETE FROM trainings WHERE id = $1', [trainingId]);
+    const deleted = await TrainingModel.findOneAndDelete({
+      _id: trainingId,
+      trainerId: trainer.sub,
+      enrolledCount: 0,
     });
+
+    if (!deleted) {
+      throw new ConflictError(
+        'Cannot delete a training program with active enrollments. Close the training or cancel enrollments first.',
+        'HAS_ACTIVE_ENROLLMENTS'
+      );
+    }
+
+    await EnrollmentModel.deleteMany({ trainingId });
   }
 }

@@ -1,12 +1,20 @@
 import { Router } from 'express';
-import { DbExecutor } from '../db/pool.js';
+import { pingMongo } from '../db/mongo.js';
 
-export function createHealthRouter(db: DbExecutor) {
+export function createHealthRouter() {
   const router = Router();
 
   router.get('/', async (_req, res, next) => {
     try {
-      await db.query('SELECT 1 AS ok');
+      const connected = await pingMongo();
+      if (!connected) {
+        return res.status(503).json({
+          success: false,
+          status: 'degraded',
+          database: 'disconnected',
+          timestamp: new Date().toISOString(),
+        });
+      }
       res.status(200).json({
         success: true,
         status: 'ok',

@@ -1,4 +1,5 @@
 import { NextFunction, Request, Response } from 'express';
+import mongoose from 'mongoose';
 import { ZodError } from 'zod';
 import { AppError } from '../utils/errors.js';
 
@@ -37,19 +38,20 @@ export function errorHandler(
     });
   }
 
-  const pgErr = err as { code?: string; message?: string };
-  if (pgErr?.code === '23505') {
-    return res.status(409).json({
-      success: false,
-      code: 'CONFLICT',
-      message: 'A conflicting record already exists',
-    });
-  }
-  if (pgErr?.code === '22P02') {
+  if (err instanceof mongoose.Error.CastError) {
     return res.status(400).json({
       success: false,
       code: 'INVALID_ID',
       message: 'Invalid identifier format',
+    });
+  }
+
+  const mongoErr = err as { code?: number; message?: string };
+  if (mongoErr?.code === 11000) {
+    return res.status(409).json({
+      success: false,
+      code: 'CONFLICT',
+      message: 'A conflicting record already exists',
     });
   }
 

@@ -1,83 +1,77 @@
-import { PGlite } from '@electric-sql/pglite';
+import dotenv from 'dotenv';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import mongoose from 'mongoose';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
-import { AppConfig } from '../src/config/env.js';
-import { DbClient, DbExecutor, QueryResultLike } from '../src/db/pool.js';
-import { initializeSchema } from '../src/db/schema.js';
-import { QueryResultRow } from 'pg';
+import { AppConfig, normalizeMongoUri } from '../src/config/env.js';
+import { connectMongo, disconnectMongo } from '../src/db/mongo.js';
+import { EnrollmentModel } from '../src/models/Enrollment.js';
+import { TrainingModel } from '../src/models/Training.js';
+import { UserModel } from '../src/models/User.js';
 
-function createPgliteExecutor(pg: PGlite): DbExecutor {
-  // Serialize transactions on a single PGlite instance (just like row locks serialize concurrent requests)
-  let txChain = Promise.resolve();
+dotenv.config();
 
-  const clientWrapper: DbClient = {
-    async query<T extends QueryResultRow = QueryResultRow>(
-      text: string,
-      params?: unknown[]
-    ): Promise<QueryResultLike<T>> {
-      const res = await pg.query<T>(text, params);
-      return {
-        rows: res.rows,
-        rowCount: res.affectedRows ?? res.rows.length,
-      };
-    },
-  };
-
-  return {
-    query: clientWrapper.query,
-    async withTransaction<T>(fn: (client: DbClient) => Promise<T>): Promise<T> {
-      const run = txChain.then(async () => {
-        await pg.query('BEGIN');
-        try {
-          const result = await fn(clientWrapper);
-          await pg.query('COMMIT');
-          return result;
-        } catch (err) {
-          await pg.query('ROLLBACK');
-          throw err;
-        }
-      });
-      txChain = run.then(
-        () => undefined,
-        () => undefined
-      );
-      return run;
-    },
-    async close() {
-      await pg.close();
-    },
-  };
+function buildIsolatedTestUri(rawUri: string): string {
+  const normalized = normalizeMongoUri(rawUri);
+  const queryIdx = normalized.indexOf('?');
+  const base = queryIdx === -1 ? normalized : normalized.slice(0, queryIdx);
+  const query = queryIdx === -1 ? '' : normalized.slice(queryIdx);
+  const schemeEnd = base.indexOf('://');
+  const slashAfterHost = base.indexOf('/', schemeEnd + 3);
+  const hostPart = slashAfterHost === -1 ? base : base.slice(0, slashAfterHost);
+  return `${hostPart}/training_enrollment_test${query}`;
 }
 
-describe('Internal Training Enrollment Management API (Integration)', () => {
-  let pg: PGlite;
-  let db: DbExecutor;
+describe('Internal Training Enrollment Management API (MongoDB Integration)', () => {
+  let mongod: MongoMemoryServer | undefined;
+  let usingExternalTestDb = false;
   let app: ReturnType<typeof createApp>;
 
   const testConfig: AppConfig = {
     port: 5000,
     nodeEnv: 'test',
-    databaseUrl: 'pglite://memory',
-    databaseSsl: false,
+    mongodbUri: '',
     jwtSecret: 'integration-test-jwt-secret-key-min-32-chars',
     jwtExpiresIn: '1h',
     corsAllowedOrigins: ['http://localhost:5173'],
   };
 
   beforeAll(async () => {
-    pg = new PGlite();
-    db = createPgliteExecutor(pg);
-    await initializeSchema(db);
-    app = createApp(db, testConfig);
+    const externalUri = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
+    let uri: string;
+    if (externalUri) {
+      usingExternalTestDb = true;
+      uri = buildIsolatedTestUri(externalUri);
+    } else {
+      mongod = await MongoMemoryServer.create();
+      uri = mongod.getUri();
+    }
+
+    await connectMongo(uri);
+    await Promise.all([
+      UserModel.syncIndexes(),
+      TrainingModel.syncIndexes(),
+      EnrollmentModel.syncIndexes(),
+    ]);
+    app = createApp(testConfig);
   });
 
   beforeEach(async () => {
-    await db.query('TRUNCATE TABLE enrollments, trainings, users CASCADE');
+    const collections = mongoose.connection.collections;
+    for (const key of Object.keys(collections)) {
+      await collections[key].deleteMany({});
+    }
   });
 
   afterAll(async () => {
-    await db.close();
+    if (usingExternalTestDb && mongoose.connection.readyState === 1 && mongoose.connection.db) {
+      await mongoose.connection.db.dropDatabase();
+    }
+    await disconnectMongo();
+    if (mongod) {
+      await mongod.stop();
+    }
   });
 
   async function registerUser(
@@ -129,6 +123,15 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
     expect(res.status).toBe(201);
     return res.body.data.training;
   }
+
+  it('normalizes MongoDB URIs containing unencoded @ in password', () => {
+    const normalized = normalizeMongoUri(
+      'mongodb+srv://user_name:Pass@2001@cluster0.example.mongodb.net/'
+    );
+    expect(normalized).toBe(
+      'mongodb+srv://user_name:Pass%402001@cluster0.example.mongodb.net/'
+    );
+  });
 
   it('reports healthy database connection on GET /api/health', async () => {
     const res = await request(app).get('/api/health');
@@ -185,7 +188,6 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
 
     const training = await createSampleTraining(trainerA.token);
 
-    // Employee blocked from trainer-only endpoints
     const empCreate = await request(app)
       .post('/api/trainings')
       .set('Authorization', `Bearer ${employee.token}`)
@@ -210,7 +212,6 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
       .set('Authorization', `Bearer ${employee.token}`);
     expect(empViewTrainingEnrollments.status).toBe(403);
 
-    // Trainer blocked from employee-only endpoints
     const trainerEnroll = await request(app)
       .post('/api/enrollments')
       .set('Authorization', `Bearer ${trainerA.token}`)
@@ -222,7 +223,6 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
       .set('Authorization', `Bearer ${trainerA.token}`);
     expect(trainerMyEnrollments.status).toBe(403);
 
-    // Trainer B cannot modify or inspect Trainer A's training
     const otherTrainerEdit = await request(app)
       .put(`/api/trainings/${training.id}`)
       .set('Authorization', `Bearer ${trainerB.token}`)
@@ -245,7 +245,6 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
     expect(training.availableSeats).toBe(2);
     expect(training.enrolledCount).toBe(0);
 
-    // Emp1 enrolls (1/2)
     const e1 = await request(app)
       .post('/api/enrollments')
       .set('Authorization', `Bearer ${emp1.token}`)
@@ -254,7 +253,6 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
     expect(e1.body.data.enrollment.status).toBe('ENROLLED');
     expect(e1.body.data.enrollment.availableSeats).toBe(1);
 
-    // Emp1 cannot enroll twice in the same training
     const e1Dup = await request(app)
       .post('/api/enrollments')
       .set('Authorization', `Bearer ${emp1.token}`)
@@ -262,7 +260,6 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
     expect(e1Dup.status).toBe(409);
     expect(e1Dup.body.code).toBe('ALREADY_ENROLLED');
 
-    // Emp2 enrolls (2/2)
     const e2 = await request(app)
       .post('/api/enrollments')
       .set('Authorization', `Bearer ${emp2.token}`)
@@ -270,7 +267,7 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
     expect(e2.status).toBe(201);
     expect(e2.body.data.enrollment.availableSeats).toBe(0);
 
-    // CRITICAL BUSINESS RULE: Emp3 is rejected when seat limit is reached
+    // Critical Business Rule: 3rd enrollment rejected when seatLimit = 2
     const e3Rejected = await request(app)
       .post('/api/enrollments')
       .set('Authorization', `Bearer ${emp3.token}`)
@@ -278,20 +275,17 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
     expect(e3Rejected.status).toBe(409);
     expect(e3Rejected.body.code).toBe('SEAT_LIMIT_REACHED');
 
-    // Trainer cannot lower seat limit below active enrollments
     const shrinkFail = await request(app)
       .put(`/api/trainings/${training.id}`)
       .set('Authorization', `Bearer ${trainer.token}`)
       .send({ seatLimit: 1 });
     expect(shrinkFail.status).toBe(409);
 
-    // Trainer cannot delete training with active enrollments
     const deleteFail = await request(app)
       .delete(`/api/trainings/${training.id}`)
       .set('Authorization', `Bearer ${trainer.token}`);
     expect(deleteFail.status).toBe(409);
 
-    // Trainer views enrolled employees
     const roster = await request(app)
       .get(`/api/trainings/${training.id}/enrollments`)
       .set('Authorization', `Bearer ${trainer.token}`);
@@ -299,7 +293,6 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
     expect(roster.body.data.enrollments).toHaveLength(2);
     expect(roster.body.data.training.availableSeats).toBe(0);
 
-    // Trainer marks Emp2 as COMPLETED (still occupies a seat)
     const completed = await request(app)
       .patch(`/api/enrollments/${e2.body.data.enrollment.id}/status`)
       .set('Authorization', `Bearer ${trainer.token}`)
@@ -307,14 +300,12 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
     expect(completed.status).toBe(200);
     expect(completed.body.data.enrollment.status).toBe('COMPLETED');
 
-    // Emp3 is still rejected because COMPLETED still occupies a seat
     const e3StillRejected = await request(app)
       .post('/api/enrollments')
       .set('Authorization', `Bearer ${emp3.token}`)
       .send({ trainingId: training.id });
     expect(e3StillRejected.status).toBe(409);
 
-    // Emp1 cancels enrollment -> frees 1 seat
     const cancelled = await request(app)
       .patch(`/api/enrollments/${e1.body.data.enrollment.id}/cancel`)
       .set('Authorization', `Bearer ${emp1.token}`);
@@ -322,7 +313,6 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
     expect(cancelled.body.data.enrollment.status).toBe('CANCELLED');
     expect(cancelled.body.data.enrollment.availableSeats).toBe(1);
 
-    // Now Emp3 can enroll
     const e3Success = await request(app)
       .post('/api/enrollments')
       .set('Authorization', `Bearer ${emp3.token}`)
@@ -330,7 +320,6 @@ describe('Internal Training Enrollment Management API (Integration)', () => {
     expect(e3Success.status).toBe(201);
     expect(e3Success.body.data.enrollment.availableSeats).toBe(0);
 
-    // Emp2 checks their enrollment status
     const emp2Mine = await request(app)
       .get('/api/enrollments/my')
       .set('Authorization', `Bearer ${emp2.token}`);
