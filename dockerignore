@@ -1,0 +1,11 @@
+# Keep the image small and never copy secrets into it
+target/
+.env
+.env.*
+!.env.example
+.git/
+.idea/
+.vscode/
+*.iml
+.DS_Store
+node_modules/
