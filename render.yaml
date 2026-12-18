@@ -1,0 +1,29 @@
+databases:
+  - name: training-enrollment-db
+    plan: free
+    databaseName: training_enrollment
+    user: training_user
+
+services:
+  - type: web
+    name: internal-training-enrollment-api
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: training-enrollment-db
+          property: connectionString
+      - key: DATABASE_SSL
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 24h
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
