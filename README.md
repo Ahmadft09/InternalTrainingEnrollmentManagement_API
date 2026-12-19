@@ -6,8 +6,8 @@ A production-ready REST API for the **Internal Training Enrollment Management Sy
 
 ## Live Links
 
-- **Live Backend API**: _Pending deployment (will be updated upon deployment)_
-- **Live Frontend Application**: _Pending deployment (will be updated upon deployment)_
+- **Live Backend API**: https://internaltrainingenrollmentmanagement-api-eevo.onrender.com
+- **Live Frontend Application**: https://internaltrainingenrollmentmanagemen.vercel.app
 - **Frontend Repository**: https://github.com/Ahmadft09/InternalTrainingEnrollmentManagement_FrontEnd
 
 ---
